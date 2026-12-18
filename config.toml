@@ -1,0 +1,192 @@
+# Spotify Automated Audiobook & Daily Story Studio
+# You can edit this file directly OR update it from the Web Dashboard ("Settings & Spotify" tab).
+
+[show]
+title = "Midnight Chapters: Daily Serialized Stories"
+title_hi = "आधी रात के पन्ने: दैनिक ऑडियो कहानियाँ"
+subtitle = "A new 7-episode story arc every week — linked daily chapters in English & Hindi."
+description = "Original serialized audiobook stories released daily in both English and Hindi. Each story unfolds across 7 connected episodes before wrapping up and launching a brand-new title."
+description_hi = "अंग्रेज़ी और हिंदी में रोज़ाना नई धारावाहिक ऑडियो कहानियाँ। हर कहानी 7 जुड़े हुए एपिसोड में पूरी होती है, फिर एक नई कहानी शुरू होती है।"
+author = "Harshit Gupta"
+email = "creator@example.com"
+language = "en-us"
+category = "Fiction"
+subcategory = "Drama"
+explicit = false
+currency = "INR"
+base_url = "http://127.0.0.1:8787"
+cover_image_filename = "cover.svg"
+website_url = "http://127.0.0.1:8787"
+copyright = "© 2026 Midnight Chapters Studio"
+digital_voice_disclosure = true
+digital_voice_notice = "This episode is narrated by a digital voice."
+digital_voice_notice_hi = "यह एपिसोड डिजिटल आवाज़ (AI narration) द्वारा सुनाया गया है।"
+
+[languages]
+# Mode:
+#   "both"      = publish 1 English AND 1 Hindi episode every day (bilingual catalog!)
+#   "alternate" = alternate story arcs (Story 1 English -> Story 2 Hindi -> ...)
+#   "en"        = English only
+#   "hi"        = Hindi only
+mode = "both"
+enabled = ["en", "hi"]
+
+[schedule]
+daily_time = "08:00"
+timezone = "Asia/Kolkata"
+episodes_per_story = 7
+weekly_review_day = 6
+weekly_review_time = "20:00"
+one_episode_per_day = true
+poll_interval_seconds = 30
+
+[story]
+# LLM provider: "mock" (offline demo), "gemini", "openai", or "anthropic"
+provider = "gemini"
+model = ""
+target_words_per_episode = 750
+temperature = 0.85
+include_recap = true
+include_next_hook = true
+audience = "Adults & young adults who love bingeable serialized fiction in English & Hindi"
+
+[tts]
+# Narration provider:
+#   "macos_say"   = FREE real spoken voice built into macOS (English + Hindi via Lekha!)
+#   "edge_tts"    = FREE neural MP3 voices (pip install edge-tts)
+#   "openai"      = OpenAI TTS MP3 (needs OPENAI_API_KEY)
+#   "elevenlabs"  = ElevenLabs MP3 (needs ELEVENLABS_API_KEY — Spotify partner)
+#   "demo_wav"    = 4-second placeholder chime (unit tests only)
+provider = "elevenlabs"
+default_voice = "Rishi"
+default_hindi_voice = "Lekha"
+default_hindi_edge_voice = "hi-IN-SwaraNeural"
+default_hindi_openai_voice = "nova"
+rate = 165
+elevenlabs_model = "eleven_multilingual_v2"
+openai_tts_model = "gpt-4o-mini-tts"
+
+[publishing]
+# Hosting mode: "local", "github_pages", or "s3"
+mode = "github_pages"
+publish_dir = ""
+git_remote = "origin"
+git_branch = "main"
+s3_bucket = ""
+s3_prefix = "podcast"
+s3_region = "auto"
+
+s3_endpoint_url = ""
+[spotify]
+# Fill these in here OR via the Web Dashboard -> "Settings & Spotify" tab.
+# API secrets (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) are saved securely in `.env`.
+enabled = true
+show_id = ""
+show_id_hi = ""
+market = "IN"
+
+[weekly_review]
+send_webhook = false
+send_email = false
+send_telegram = false
+
+[dashboard]
+host = "127.0.0.1"
+port = 8787
+
+[paths]
+data_dir = "data"
+output_dir = "output"
+reports_dir = "reports"
+
+# Listener Taste / Genre Profiles (English + Hindi voices configured for each!)
+
+[[tastes]]
+id = "scifi_noir"
+name = "Sci-Fi Noir"
+weight = 2
+mood = "Atmospheric, neon-lit, inquisitive, slightly mysterious"
+themes = ["memory trade", "off-world detectives", "sentient archives", "time-locked cities"]
+macos_voice = "Daniel"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-GB-RyanNeural"
+edge_hindi_voice = "hi-IN-MadhurNeural"
+openai_voice = "onyx"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#38bdf8"
+
+[[tastes]]
+id = "cozy_mystery"
+name = "Cozy Mystery"
+weight = 2
+mood = "Warm, witty, clever puzzle-box intrigue without graphic violence"
+themes = ["hillside bookshops", "missing heirlooms", "rainy coastal towns", "midnight train clues"]
+macos_voice = "Samantha"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-IN-NeerjaNeural"
+edge_hindi_voice = "hi-IN-SwaraNeural"
+openai_voice = "nova"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#f59e0b"
+
+[[tastes]]
+id = "mythic_fantasy"
+name = "Mythological Fantasy"
+weight = 2
+mood = "Epic, lyrical, wonder-filled, rooted in folklore"
+themes = ["forgotten rivers", "star-forged oaths", "clockwork temples", "wandering cartographers"]
+macos_voice = "Rishi"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-IN-PrabhatNeural"
+edge_hindi_voice = "hi-IN-MadhurNeural"
+openai_voice = "shimmer"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#a78bfa"
+
+[[tastes]]
+id = "psych_thriller"
+name = "Psychological Thriller"
+weight = 2
+mood = "Tense, grounded, intimate, escalating twists"
+themes = ["unreliable recordings", "locked observatory", "vanishing neighbor", "two conflicting diaries"]
+macos_voice = "Daniel"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-US-GuyNeural"
+edge_hindi_voice = "hi-IN-MadhurNeural"
+openai_voice = "echo"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#fb7185"
+
+[[tastes]]
+id = "historical_adventure"
+name = "Historical Adventure"
+weight = 1
+mood = "Vivid, courageous, sensory-rich journey across eras"
+themes = ["silk road letters", "lost astronomical chart", "mountain courier", "harbor lighthouse secret"]
+macos_voice = "Rishi"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-GB-SoniaNeural"
+edge_hindi_voice = "hi-IN-SwaraNeural"
+openai_voice = "fable"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#34d399"
+
+[[tastes]]
+id = "warm_slice_of_life"
+name = "Heartwarming Drama"
+weight = 1
+mood = "Reflective, hopeful, character-driven, cozy bedtime listening"
+themes = ["late-night bakery", "second-chance letters", "rooftop radio station", "borrowed bicycle"]
+macos_voice = "Samantha"
+macos_hindi_voice = "Lekha"
+edge_voice = "en-IN-NeerjaNeural"
+edge_hindi_voice = "hi-IN-SwaraNeural"
+openai_voice = "alloy"
+elevenlabs_voice = ""
+spotify_category = "Fiction"
+accent_color = "#fb923c"

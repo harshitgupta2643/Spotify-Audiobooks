@@ -50,6 +50,10 @@ include_recap = true
 include_next_hook = true
 audience = "Adults & young adults who love bingeable serialized fiction in English & Hindi"
 
+[images]
+# Cover image provider: "cloudflare" uses Workers AI FLUX.1 schnell; "openai" uses GPT Image.
+provider = "cloudflare"
+
 [tts]
 # Narration provider:
 #   "macos_say"   = FREE real spoken voice built into macOS (English + Hindi via Lekha!)
@@ -57,7 +61,7 @@ audience = "Adults & young adults who love bingeable serialized fiction in Engli
 #   "openai"      = OpenAI TTS MP3 (needs OPENAI_API_KEY)
 #   "elevenlabs"  = ElevenLabs MP3 (needs ELEVENLABS_API_KEY — Spotify partner)
 #   "demo_wav"    = 4-second placeholder chime (unit tests only)
-provider = "elevenlabs"
+provider = "macos_say"
 default_voice = "Rishi"
 default_hindi_voice = "Lekha"
 default_hindi_edge_voice = "hi-IN-SwaraNeural"
@@ -67,8 +71,9 @@ elevenlabs_model = "eleven_multilingual_v2"
 openai_tts_model = "gpt-4o-mini-tts"
 
 [publishing]
-# Hosting mode: "local", "github_pages", or "s3"
-mode = "github_pages"
+# Mode: "spotify_authors" (full audiobook bundles only; manual portal upload),
+# "local", "github_pages", or "s3" (podcast RSS feeds)
+mode = "spotify_authors"
 publish_dir = "/Users/harshitgupta/Desktop/spotify-audiobook-feed"
 git_remote = "origin"
 git_branch = "main"

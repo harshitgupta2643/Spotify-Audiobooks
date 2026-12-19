@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import json
+import base64
+import io
 import os
 import tempfile
 import threading
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import date, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
+from PIL import Image
+from studio.audiobook_bundler import (
+    _copy_spotify_compatible_audio,
+    _generate_openai_cover_art,
+    bundle_story_as_audiobook,
+    generate_spotify_upload_metadata,
+)
 from studio.config import load_config, save_dotenv_values, update_config_toml
 from studio.dashboard import make_handler
 from studio.db import StudioDB
@@ -121,6 +132,97 @@ themes = ["ancient rivers"]
         hi_xml = self.cfg.rss_path_hi.read_text(encoding="utf-8")
         self.assertIn("<language>hi-in</language>", hi_xml)
         self.assertIn("डिजिटल आवाज़", hi_xml)
+
+    def test_spotify_authors_mode_only_builds_full_story_bundle(self) -> None:
+        update_config_toml(self.cfg.config_path, {"publishing": {"mode": "spotify_authors"}})
+        self.cfg.reload()
+
+        with (
+            patch("studio.pipeline.sync_published_feed") as sync_feed,
+            patch("studio.pipeline.build_rss_feed") as build_feed,
+        ):
+            runs = [
+                run_daily_cycle(
+                    self.cfg,
+                    self.db,
+                    publish_date=(date(2026, 12, 1) + timedelta(days=index)).isoformat(),
+                    language="en",
+                )
+                for index in range(7)
+            ]
+
+        sync_feed.assert_not_called()
+        build_feed.assert_not_called()
+        final_run = runs[-1]
+        self.assertIn("COMPLETE AUDIOBOOK BUNDLE READY FOR SPOTIFY FOR AUTHORS", final_run["message"])
+        self.assertEqual(final_run["results"][0]["publish"]["mode"], "spotify_authors")
+        self.assertEqual(final_run["results"][0]["rss_path"], "")
+        bundle_path = Path(final_run["bundle_path"])
+        self.assertTrue((bundle_path / "metadata.json").exists())
+        self.assertTrue((bundle_path / "chapters.csv").exists())
+        self.assertTrue((bundle_path / "supplemental.pdf").exists())
+        self.assertTrue((bundle_path / "supplemental.pdf").read_bytes().startswith(b"%PDF"))
+        metadata = json.loads((bundle_path / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["title"], self.db.get_story(int(final_run["story_id"]))["title"])
+        self.assertTrue(metadata["subtitle"])
+        self.assertTrue(metadata["series_name"])
+        self.assertEqual(metadata["series_number"], 1)
+        self.assertTrue(metadata["description"])
+        self.assertLessEqual(len(metadata["description"]), 2000)
+        self.assertEqual(metadata["cover_image"], "cover.jpg")
+        with Image.open(bundle_path / "cover.jpg") as cover:
+            self.assertEqual(cover.format, "JPEG")
+            self.assertEqual(cover.size, (3000, 3000))
+        pdf_bytes = (bundle_path / "supplemental.pdf").read_bytes()
+        self.assertIn(b"/FontFile2", pdf_bytes)
+        self.assertIn(b"/ToUnicode", pdf_bytes)
+        self.assertEqual(len(list((bundle_path / "chapters").glob("chapter_*"))), 7)
+        bundle_story_as_audiobook(self.cfg, self.db, int(final_run["story_id"]))
+        self.assertEqual(len(list((bundle_path / "chapters").glob("chapter_*"))), 7)
+
+        story_id = int(final_run["story_id"])
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.cfg, self.db))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Simulate a pre-upgrade completed bundle; dashboard state should rebuild its missing upload assets.
+            (bundle_path / "cover.jpg").unlink()
+            (bundle_path / "supplemental.pdf").unlink()
+            prepare_request = Request(
+                f"http://127.0.0.1:{server.server_port}/api/stories/prepare-authors-package",
+                data=json.dumps({"story_id": story_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(prepare_request) as response:
+                prepared = json.loads(response.read())
+            self.assertEqual(prepared["download_url"], f"/api/stories/{story_id}/authors-package.zip")
+            self.assertTrue((bundle_path / "cover.jpg").exists())
+            self.assertTrue((bundle_path / "supplemental.pdf").exists())
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/state") as response:
+                migrated_state = json.loads(response.read())
+            self.assertTrue(migrated_state["rss"]["disabled"])
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/stories/{story_id}/authors-package.zip") as response:
+                archive_bytes = response.read()
+                self.assertEqual(response.headers.get_content_type(), "application/zip")
+            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                names = archive.namelist()
+            self.assertIn(f"{bundle_path.name}/metadata.json", names)
+            self.assertIn(f"{bundle_path.name}/cover.jpg", names)
+            self.assertIn(f"{bundle_path.name}/supplemental.pdf", names)
+            final_chapter = next((bundle_path / "chapters").glob("chapter_07.*"))
+            self.assertIn(f"{bundle_path.name}/chapters/{final_chapter.name}", names)
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/state") as response:
+                state = json.loads(response.read())
+            card = next(item for item in state["stories"] if int(item["id"]) == story_id)
+            self.assertEqual(card["upload_metadata"]["title"], metadata["title"])
+            self.assertEqual(card["bundle_assets"]["audio_count"], 7)
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/stories/{story_id}/cover.jpg") as response:
+                self.assertEqual(response.headers.get_content_type(), "image/jpeg")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_idempotency_and_pause_stop(self) -> None:
         day = "2026-12-10"
@@ -296,6 +398,132 @@ themes = ["ancient rivers"]
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+    def test_llm_generates_spotify_listing_copy_and_voice_disclosure(self) -> None:
+        update_config_toml(self.cfg.config_path, {"story": {"provider": "gemini"}})
+        self.cfg.reload()
+        story = {
+            "title": "The Lantern River",
+            "language": "en",
+            "logline": "A mapmaker restores a vanished river and wakes its keeper.",
+            "setting": "A mountain valley of copper bells.",
+            "characters": [],
+            "season_number": 4,
+        }
+        generated = {
+            "subtitle": "A lyrical fantasy audiobook",
+            "series_name": "Midnight Chapters: English Stories",
+            "description": "A mapmaker follows a river no one remembers.",
+            "cover_art_prompt": "A luminous river flowing through a mountain map, literary style.",
+        }
+        with patch("studio.audiobook_bundler.LLMClient.generate_json", return_value=generated) as llm_call:
+            metadata = generate_spotify_upload_metadata(
+                self.cfg,
+                story,
+                [{"episode_number": 1, "title": "The Map", "summary": "The first clue."}],
+                self.cfg.taste_by_id("mythic_fantasy"),
+            )
+
+        self.assertEqual(metadata["metadata_source"], "gemini")
+        self.assertEqual(metadata["title"], story["title"])
+        self.assertEqual(metadata["subtitle"], generated["subtitle"])
+        self.assertEqual(metadata["series_name"], generated["series_name"])
+        self.assertIn(self.cfg.show["digital_voice_notice"], metadata["description"])
+        self.assertEqual(metadata["cover_art_prompt"], generated["cover_art_prompt"])
+        llm_call.assert_called_once()
+
+    def test_openai_gpt_cover_art_response_is_saved_as_generated_image(self) -> None:
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (32, 32), color="navy").save(image_buffer, format="JPEG")
+        image_b64 = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+
+        class FakeResponse:
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps({"data": [{"b64_json": image_b64}]}).encode()
+
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "fake-openai-key"}),
+            patch("studio.audiobook_bundler.urllib.request.urlopen", return_value=FakeResponse()) as api_call,
+        ):
+            generated, source, error = _generate_openai_cover_art("Illustrate the lost river.")
+
+        self.assertEqual(generated, image_buffer.getvalue())
+        self.assertEqual(source, "openai-gpt-image-2.5-sunburst")
+        self.assertEqual(error, "")
+        self.assertEqual(api_call.call_args.kwargs["timeout"], 300)
+        request = api_call.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/images/generations")
+        self.assertEqual(request.get_header("Authorization"), "Bearer fake-openai-key")
+        self.assertEqual(json.loads(request.data)["model"], "gpt-image-2.5-sunburst")
+
+    def test_openai_image_quota_explains_fallback_reason(self) -> None:
+        response_body = json.dumps({"error": {"message": "You exceeded the image generation quota. Check API billing."}}).encode()
+        http_error = HTTPError(
+            "https://api.openai.com/v1/images/generations", 429, "Quota", {}, io.BytesIO(response_body)
+        )
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "fake-openai-key"}),
+            patch("studio.audiobook_bundler.urllib.request.urlopen", side_effect=http_error),
+        ):
+            generated, source, error = _generate_openai_cover_art("Illustrate the lost river.")
+        self.assertIsNone(generated)
+        self.assertEqual(source, "local_artwork_fallback")
+        self.assertIn("GPT Image generation is unavailable", error)
+        self.assertIn("OpenAI API billing", error)
+        http_error.close()
+
+    def test_missing_openai_image_key_explains_setting(self) -> None:
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            generated, source, error = _generate_openai_cover_art("Illustrate the lost river.")
+        self.assertIsNone(generated)
+        self.assertEqual(source, "local_artwork_fallback")
+        self.assertIn("OPENAI_API_KEY", error)
+
+    def test_audiobook_bundle_converts_m4a_chapter_to_wav_when_converter_exists(self) -> None:
+        source = self.root / "chapter.m4a"
+        source.write_bytes(b"mock m4a data")
+        chapters_dir = self.root / "chapters"
+        chapters_dir.mkdir()
+
+        def fake_convert(command: list[str], **_kwargs: object) -> None:
+            Path(command[-1]).write_bytes(b"wav audio")
+
+        with (
+            patch("studio.audiobook_bundler.shutil.which", return_value="/usr/bin/afconvert"),
+            patch("studio.audiobook_bundler.subprocess.run", side_effect=fake_convert),
+        ):
+            filename, warning = _copy_spotify_compatible_audio(source, chapters_dir, 3)
+
+        self.assertEqual(filename, "chapter_03.wav")
+        self.assertEqual(warning, "")
+        self.assertEqual((chapters_dir / filename).read_bytes(), b"wav audio")
+
+    def test_dashboard_api_state_works_in_spotify_authors_mode(self) -> None:
+        update_config_toml(self.cfg.config_path, {"publishing": {"mode": "spotify_authors"}})
+        self.cfg.reload()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.cfg, self.db))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/state") as response:
+                state = json.loads(response.read())
+            self.assertEqual(state["settings"]["publishing_mode"], "spotify_authors")
+            self.assertEqual(state["rss_feeds"], [])
+            self.assertTrue(state["rss"]["disabled"])
+            with self.assertRaises(HTTPError) as error:
+                urlopen(f"http://127.0.0.1:{server.server_port}/feed/rss.xml")
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_s3_publisher_uses_dashboard_endpoint_and_uploads_feed_audio(self) -> None:
         update_config_toml(

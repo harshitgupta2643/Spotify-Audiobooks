@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -23,6 +24,8 @@ import urllib.request
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+
+import certifi
 
 from studio.config import StudioConfig, TasteProfile
 
@@ -245,7 +248,8 @@ class TTSEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(req, timeout=180, context=ssl_context) as resp:
                 path.write_bytes(resp.read())
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
@@ -284,10 +288,21 @@ class TTSEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(req, timeout=180, context=ssl_context) as resp:
                 path.write_bytes(resp.read())
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
+            try:
+                details = json.loads(body).get("detail", {})
+            except (json.JSONDecodeError, AttributeError):
+                details = {}
+            if exc.code == 402 and details.get("code") == "paid_plan_required":
+                raise RuntimeError(
+                    "This ElevenLabs Voice Library voice requires a paid plan for API use. "
+                    "Use a Voice Design voice available to your plan, upgrade your ElevenLabs plan, "
+                    "or switch TTS provider to Edge TTS or macOS built-in voices."
+                ) from exc
             raise RuntimeError(f"ElevenLabs HTTP {exc.code}: {body[:400]}") from exc
 
         return SynthesisResult(

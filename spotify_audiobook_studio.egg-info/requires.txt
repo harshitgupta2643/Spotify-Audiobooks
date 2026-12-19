@@ -1,4 +1,7 @@
 certifi>=2024.2.2
+Pillow>=11.0.0
+reportlab>=4.2.0
+uharfbuzz>=0.40.0
 
 [all]
 edge-tts>=6.1.12

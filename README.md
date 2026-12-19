@@ -8,16 +8,17 @@ Runs continuously in the background until you explicitly pause or stop it.
 
 ## Important Note on How Spotify Publishing Works
 
-Spotify **does not provide a public Web API to upload audio files or publish episodes/audiobooks directly**. Instead, this system uses Spotify's official, policy-compliant publishing pipelines:
+Spotify supports direct audiobook publishing through the **Spotify for Authors website**, but this app has no supported upload API for submitting a book automatically. Podcast episodes are a separate Spotify for Creators/RSS workflow.
 
 1. **Daily Serialized Episodes (100% Automated via RSS):**
    - You register your public `rss.xml` URL **once** in [Spotify for Creators](https://creators.spotify.com).
    - Every day, this agent generates the next linked episode, synthesizes the audio, updates `rss.xml`, and pushes it to your host (`github_pages` or `s3`/Cloudflare R2).
    - In the dashboard, **Post / Sync** immediately rebuilds the RSS feed and syncs that episode's audio to your configured host. Spotify publishes it after its next feed crawl; this is not a direct Spotify upload.
    - Automatic mode is already supported: start the daemon and it generates and syncs episodes at `[schedule].daily_time`. Spotify then crawls the updated feed. A public host is required; `local` mode is for testing only.
-2. **Full Standalone Audiobooks (Auto-Bundled for Spotify for Authors):**
-   - When Episode 7 wraps up a story arc, the system automatically exports a ready-to-upload audiobook folder in `output/audiobooks/<story_slug>/` (numbered chapter audio files, full manuscript, `metadata.json`, `chapters.csv`, cover art SVG, and a checklist).
-   - Because Spotify for Authors doesn't offer an open upload API, you can optionally upload finished bundles at [authors.spotify.com](https://authors.spotify.com) during your weekly review.
+2. **Full Standalone Audiobooks (Spotify for Authors):**
+   - When the final chapter wraps up a story arc, the system exports an upload package in `output/audiobooks/<story_slug>/`: LLM-prepared title/subtitle/series/description and cover-art brief in `metadata.json`, a square 3000×3000 `cover.jpg` (generated with Cloudflare Workers AI FLUX.1 schnell by default, or OpenAI GPT Image when selected; otherwise a local fallback with the reason recorded), supported chapter audio (M4A is converted to WAV on macOS), an optional `supplemental.pdf` chapter guide, manuscript, CSV, and checklist. Hindi PDFs embed a Devanagari font and use HarfBuzz shaping. The dashboard shows metadata, cover provenance, and any image generation error on each completed book card.
+   - In Settings & Spotify, select **Cloudflare Workers AI** and enter your Cloudflare Account ID and API token. Create the token from Cloudflare's Workers AI page using **Use REST API**; a custom token needs **Workers AI Read** permission. See [Cloudflare's REST API setup](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) and [pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/). Workers AI currently includes 10,000 free neurons per day. Then click **Regenerate Cover Image** on a completed story. The story-text provider in `[story].provider` is configured separately.
+   - In dashboard Settings → Publishing Mode, choose **Spotify for Authors — full audiobooks only**. The app keeps chapter audio local, does not publish chapters as a podcast/RSS feed, and bundles the complete story when its final chapter is generated. The completed story card’s **Publish in Spotify for Authors** button downloads a ZIP of that bundle and opens the Authors portal. Review the files, upload them, and click **Submit & Publish** in Spotify; the app cannot submit the book through an API.
 3. **Mandatory AI / Digital Voice Disclosure (Built In):**
    - Spotify permits digital-voice narration (e.g., ElevenLabs, OpenAI TTS, Edge TTS) with disclosure. This system automatically prepends the disclosure notice in RSS episode descriptions and includes `"digital_voice_narration": true` in audiobook metadata.
 4. **Live Spotify Monitoring (Optional):**
@@ -61,7 +62,7 @@ Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Fill in **one** LLM key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`), plus optionally `ELEVENLABS_API_KEY` (if using ElevenLabs TTS) and `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` (for live Spotify sync verification).
+Fill in **one** LLM key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`), plus optionally `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` for free daily cover generation, `ELEVENLABS_API_KEY` (if using ElevenLabs TTS), and `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` (for live Spotify sync verification).
 
 ### 2. Update `config.toml`
 - **`[story]`**: set `provider = "gemini"` (or `"openai"` / `"anthropic"`).
@@ -72,10 +73,11 @@ Fill in **one** LLM key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_K
   - `"macos_say"` — free offline built-in macOS voice (`.m4a`)
   - `"demo_wav"` — tiny offline chime for testing
 - **`[publishing]`**:
+   - `"spotify_authors"`: generate story chapters locally and create a full audiobook bundle at the story finale for manual upload in Spotify for Authors; no podcast RSS/audio hosting occurs.
   - `"github_pages"` (free, zero infra!): point `publish_dir` to a cloned GitHub Pages repo and set `[show].base_url = "https://<username>.github.io/<repo>"`. Each daily run copies `feed/` + `audio/`, commits, and pushes automatically.
    - `"s3"` (AWS S3 or Cloudflare R2): install the optional extra with `.venv/bin/python -m pip install -e ".[s3]"`. Configure the bucket, prefix, region, endpoint, and public HTTPS base URL in Settings & Spotify (or `[publishing]` / `[show]` in `config.toml`); access keys are stored in `.env` with file permissions `0600`. For R2, set its S3 endpoint and use a public HTTPS custom domain. For AWS, use a public HTTPS bucket/CDN URL and the bucket's AWS region.
   - `"local"`: serves locally from `python3 -m studio dashboard` for testing.
-- **Automatic release timing**: `[schedule].daily_time` is when the daemon generates the next episode and automatically syncs the updated feed/audio. Use the dashboard's **Post / Sync** action to trigger that host sync manually for an existing episode. Spotify controls its own feed-crawl timing, so the exact appearance time in Spotify cannot be guaranteed.
+- **Automatic release timing**: in podcast hosting modes, `[schedule].daily_time` generates and syncs a podcast episode. In `spotify_authors` mode, the daemon generates story chapters at that time, but the complete audiobook is only ready after the final chapter; upload the bundle manually in Spotify for Authors.
 - After changing storage credentials while the automation daemon is running, restart the daemon/LaunchAgent so it reloads `.env`. The feed URL must serve both `/feed/rss.xml` and `/audio/...` over public HTTPS; if you use a prefix such as `podcast`, include it at the end of `[show].base_url`.
 - **`[[tastes]]`**: add, remove, or adjust weights/voices for any genre or audience taste.
 
@@ -120,7 +122,7 @@ During your weekly check-in:
 1. Open `python3 -m studio dashboard` (or read the emailed/messaged digest).
 2. Skim the week's episode titles, listen to samples right in the browser, and check RSS/Spotify sync health.
 3. Queue any custom upcoming story ideas/titles under **Overview → Queue a Custom Story Idea**.
-4. Mark the week as reviewed (and optionally upload any newly completed 7-episode audiobook bundle from `output/audiobooks/` to Spotify for Authors).
+4. Mark the week as reviewed and, when a story is complete, upload its bundle from `output/audiobooks/<story_slug>/` to Spotify for Authors.
 
 ---
 

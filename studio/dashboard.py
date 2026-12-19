@@ -8,12 +8,14 @@ import json
 import mimetypes
 import os
 import shutil
+import zipfile
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from studio.audiobook_bundler import bundle_story_as_audiobook
 from studio.config import StudioConfig, save_dotenv_values, update_config_toml
 from studio.db import StudioDB
 from studio.pipeline import publish_episode_now, regenerate_episode, run_daily_cycle
@@ -285,7 +287,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <!-- EPISODES -->
   <section id="tab-episodes" class="panel">
-    <div class="card" style="margin-bottom:16px;">
+    <div class="card" id="spotifyCatalogCard" style="margin-bottom:16px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <div>
           <div class="stat-label">Spotify Live Catalog Feed</div>
@@ -296,10 +298,10 @@ DASHBOARD_HTML = r"""<!doctype html>
       <p class="hint" style="margin-top:10px;">Shows and episodes visible in Spotify's public catalog, plus local publishing progress. Spotify catalog visibility confirms ingestion; “Feed published” only means this studio sent the RSS feed to its configured host.</p>
       <div id="spotifyFeedBody" class="muted">Connect Spotify and refresh to load the public catalog.</div>
     </div>
-    <div class="card">
+    <div class="card" id="episodePublishCard">
       <p class="hint">Use <strong>Post / Sync</strong> to immediately rebuild the RSS feed and sync the episode audio to your configured host. Spotify then ingests it on its next crawl; direct Spotify upload is not available. Daily automation already syncs new episodes at the configured publish time.</p>
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-        <div class="stat-label">Published Episodes (Real Spoken Audio)</div>
+        <div class="stat-label" id="episodeListTitle">Published Episodes (Real Spoken Audio)</div>
         <div>
           <button onclick="setEpFilter('all')" id="fAll">All</button>
           <button onclick="setEpFilter('en')" id="fEn">English</button>
@@ -393,12 +395,24 @@ DASHBOARD_HTML = r"""<!doctype html>
             <option value="openai">OpenAI GPT</option>
             <option value="anthropic">Anthropic Claude</option>
           </select>
+          <label class="field">Audiobook Cover Image Provider</label>
+          <select id="sImageProvider">
+            <option value="cloudflare">Cloudflare Workers AI (FLUX.1 schnell — free daily allocation)</option>
+            <option value="openai">OpenAI GPT Image (paid API)</option>
+          </select>
+          <label class="field">CLOUDFLARE_ACCOUNT_ID <span id="secCfAccount" class="badge"></span></label>
+          <input id="envCloudflareAccount" type="password" placeholder="Cloudflare account ID; leave blank to keep current value"/>
+          <label class="field">CLOUDFLARE_API_TOKEN <span id="secCfToken" class="badge"></span></label>
+          <input id="envCloudflareToken" type="password" placeholder="Workers AI API token; leave blank to keep current value"/>
+          <span class="hint">Create a Workers AI token with Workers AI Read permission in Cloudflare, then save these credentials and click Generate / Regenerate Cover Image.</span>
           <label class="field">GEMINI_API_KEY <span id="secGem" class="badge"></span></label>
           <input id="envGemini" type="password" placeholder="Leave blank to keep current value"/>
           <label class="field">OPENAI_API_KEY <span id="secOai" class="badge"></span></label>
           <input id="envOpenai" type="password" placeholder="Leave blank to keep current value"/>
           <label class="field">ELEVENLABS_API_KEY <span id="secEl" class="badge"></span></label>
           <input id="envEleven" type="password" placeholder="Leave blank to keep current value"/>
+          <label class="field">ELEVENLABS_DEFAULT_VOICE_ID <span id="secElVoice" class="badge"></span></label>
+          <input id="envElevenVoiceId" type="password" placeholder="ElevenLabs voice ID; leave blank to keep current value"/>
         </div>
       </div>
 
@@ -410,10 +424,11 @@ DASHBOARD_HTML = r"""<!doctype html>
           <div><label class="field">Currency</label><select id="sCurrency"><option value="INR">INR (₹)</option><option value="USD">USD ($)</option><option value="EUR">EUR (€)</option></select></div>
         </div>
         <div class="grid-3">
-          <div><label class="field">Publishing Mode</label><select id="sPubMode"><option value="local">local (testing)</option><option value="github_pages">github_pages (free auto-push)</option><option value="s3">s3 / Cloudflare R2</option></select></div>
+          <div><label class="field">Publishing Mode</label><select id="sPubMode"><option value="spotify_authors">Spotify for Authors — full audiobooks only (manual portal upload)</option><option value="local">local (testing)</option><option value="github_pages">github_pages (podcast RSS hosting)</option><option value="s3">s3 / Cloudflare R2 (podcast RSS hosting)</option></select></div>
           <div><label class="field">Public Base URL</label><input id="sBaseUrl" placeholder="https://you.github.io/audiobooks"/></div>
           <div><label class="field">GitHub Pages Folder (if used)</label><input id="sPubDir" placeholder="/path/to/pages-repo"/></div>
         </div>
+        <p class="hint">Spotify for Authors mode generates chapters privately and creates a complete audiobook bundle when the story finishes. It does not publish these chapters as podcast episodes; upload the finished bundle manually at authors.spotify.com.</p>
         <p class="hint">For S3/R2, set a public HTTPS base URL that includes your prefix (for example, https://media.example.com/podcast). Spotify needs public read access to the RSS and audio; keep write credentials private.</p>
         <div class="grid-3">
           <div><label class="field">S3 Bucket</label><input id="sS3Bucket" placeholder="my-podcast-bucket"/></div>
@@ -533,6 +548,9 @@ function render() {
   const s = STATE.stats;
   const a = STATE.analytics;
   const curr = s.currency || 'INR';
+  const authorsOnly = STATE.settings.publishing_mode === 'spotify_authors';
+  document.querySelector('[data-tab="episodes"]').textContent = authorsOnly ? 'Audiobook Chapters' : 'Episodes & Audio Player';
+  document.querySelector('[data-tab="rss"]').style.display = authorsOnly ? 'none' : '';
 
   const dot = document.getElementById('statusDot');
   dot.className = 'dot ' + (s.automation_status === 'running' ? '' : s.automation_status);
@@ -544,13 +562,20 @@ function render() {
     ['Earnings', fmtMoney(s.total_earnings, curr), 'green', a.has_data ? `Source: ${a.latest_source}` : 'Add in Analytics tab'],
     ['Views / Plays', Number(s.total_plays || 0).toLocaleString(), 'sky', `${a.avg_completion_rate}% avg completion`],
     ['Followers', Number(s.followers || 0).toLocaleString(), 'amber', `${a.total_unique_listeners.toLocaleString()} unique listeners`],
-    ['Episodes', s.total_episodes, 'green', `EN: ${s.en_episodes} • HI: ${s.hi_episodes}`],
-    ['Episodes in Spotify', spotifyCatalogEpisodeCount(), 'sky', `${Number(s.synced_episodes || 0)} matched to local episodes`],
+    [authorsOnly ? 'Audiobook Chapters' : 'Episodes', s.total_episodes, 'green', `EN: ${s.en_episodes} • HI: ${s.hi_episodes}`],
+    authorsOnly
+      ? ['Completed Audiobooks', s.completed_stories, 'sky', 'Upload finished story bundles in Spotify for Authors']
+      : ['Episodes in Spotify', spotifyCatalogEpisodeCount(), 'sky', `${Number(s.synced_episodes || 0)} matched to local episodes`],
     ['Completed Books', s.completed_stories, '', `${s.total_duration_minutes} min total audio`],
   ];
   document.getElementById('statsGrid').innerHTML = topCards.map(([label, val, cls, sub]) =>
     `<div class="card"><div class="stat-label">${esc(label)}</div><div class="stat-value ${cls}">${esc(val)}</div><div class="stat-sub">${esc(sub)}</div></div>`
   ).join('');
+  document.getElementById('spotifyCatalogCard').style.display = authorsOnly ? 'none' : '';
+  document.getElementById('episodePublishCard').querySelector('.hint').style.display = authorsOnly ? 'none' : '';
+  document.getElementById('episodeListTitle').textContent = authorsOnly
+    ? 'Story Chapters (internal audiobook chapters; not published as podcast episodes)'
+    : 'Published Episodes (Real Spoken Audio)';
 
   // Taste select
   const sel = document.getElementById('ideaTaste');
@@ -656,7 +681,22 @@ function render() {
         <span class="muted">${st.episode_count}/${st.total_episodes} eps • ${Number(st.total_plays||0).toLocaleString()} plays • ${fmtMoney(st.total_earnings||0, curr)}</span>
       </div>
       <p class="muted" style="margin:5px 0; font-size:12.5px;">${esc(st.logline)}</p>
-      ${st.bundle_path ? `<div style="font-size:11.5px; color:#86efac;">Audiobook Bundle: <code>${esc(st.bundle_path)}</code></div>` : ''}
+      ${st.bundle_path ? `<div style="display:flex; gap:14px; align-items:flex-start; margin:10px 0;">
+        ${st.bundle_assets?.cover_available ? `<img src="/api/stories/${Number(st.id)}/cover.jpg?v=${Date.now()}" alt="${esc(st.title)} cover" style="width:112px; height:112px; object-fit:cover; border-radius:8px; border:1px solid var(--border);"/>` : '<div class="muted" style="width:112px;height:112px;display:grid;place-items:center;border:1px dashed var(--border);border-radius:8px;">Cover prepared on click</div>'}
+        <div style="font-size:12px; line-height:1.55;">
+          <strong>Spotify for Authors upload details</strong><br/>
+          <b>Title:</b> ${esc(st.upload_metadata?.title || st.title)}<br/>
+          <b>Subtitle:</b> ${esc(st.upload_metadata?.subtitle || '')}<br/>
+          <b>Series:</b> ${esc(st.upload_metadata?.series_name || STATE.settings.show_title)} · #${Number(st.upload_metadata?.series_number || 1)}<br/>
+          <b>Description:</b> ${esc(st.upload_metadata?.description || '')}<br/>
+          ${st.upload_metadata?.cover_image_error ? `<div class="hint amber" style="margin:4px 0;">Cover artwork issue: ${esc(st.upload_metadata.cover_image_error)}</div>` : ''}
+          <span class="muted">Copy: ${esc(st.upload_metadata?.metadata_source || 'generated when prepared')} · Cover: ${esc(st.upload_metadata?.cover_image_source || 'generated when prepared')}<br/>Files: cover.jpg · ${st.bundle_assets?.audio_count || 0} chapter audio files · ${st.bundle_assets?.supplemental_pdf_available ? `<a href="/api/stories/${Number(st.id)}/supplemental.pdf" target="_blank" rel="noopener noreferrer">supplemental.pdf (optional)</a>` : 'supplemental.pdf generated when prepared'}</span>
+        </div>
+      </div>
+      <div style="font-size:11.5px; color:#86efac;">${STATE.settings.publishing_mode==='spotify_authors'?'Full audiobook bundle ready for upload':'Audiobook Bundle'}: <code>${esc(st.bundle_path)}</code></div>
+      <button class="primary" onclick="publishAudiobook(${Number(st.id)})">Prepare Upload Package &amp; Open Spotify for Authors</button>
+      <span class="hint">Generates missing metadata/artwork on demand, downloads the complete package, and opens Spotify for Authors. Review files and click Submit &amp; Publish there; Spotify requires that final manual step.</span>` : ''}
+      <div style="margin-top:8px;"><button ${st.status === 'completed' ? '' : 'disabled title="Available after all chapters are complete"'} onclick="regenerateAudiobookCover(${Number(st.id)})">${st.bundle_assets?.cover_available ? 'Regenerate Cover Image' : 'Generate Cover Image'}</button>${st.status === 'completed' ? '' : ' <span class="hint">Available after all chapters are complete.</span>'}</div>
       <button class="danger" onclick="deleteStory(${Number(st.id)})">Delete Entire Story</button>
     </div>`).join('') || '<p class="muted">No stories yet.</p>';
 
@@ -687,6 +727,7 @@ function render() {
   document.getElementById('sVoiceEn').value = cfg.default_voice || 'Rishi';
   document.getElementById('sVoiceHi').value = cfg.default_hindi_voice || 'Lekha';
   document.getElementById('sLlmProvider').value = cfg.llm_provider || 'mock';
+  document.getElementById('sImageProvider').value = cfg.image_provider || 'cloudflare';
   document.getElementById('sDailyTime').value = cfg.daily_time || '08:00';
   document.getElementById('sEpsPerStory').value = cfg.episodes_per_story || 7;
   document.getElementById('sCurrency').value = cfg.currency || 'INR';
@@ -701,7 +742,10 @@ function render() {
   setBadge('secSpSec', cfg.secrets.SPOTIFY_CLIENT_SECRET);
   setBadge('secGem', cfg.secrets.GEMINI_API_KEY);
   setBadge('secOai', cfg.secrets.OPENAI_API_KEY);
+  setBadge('secCfAccount', cfg.secrets.CLOUDFLARE_ACCOUNT_ID);
+  setBadge('secCfToken', cfg.secrets.CLOUDFLARE_API_TOKEN);
   setBadge('secEl', cfg.secrets.ELEVENLABS_API_KEY);
+  setBadge('secElVoice', cfg.secrets.ELEVENLABS_DEFAULT_VOICE_ID);
   setBadge('secS3Id', cfg.secrets.S3_ACCESS_KEY_ID);
   setBadge('secS3Secret', cfg.secrets.S3_SECRET_ACCESS_KEY);
 
@@ -741,7 +785,7 @@ function renderEpisodes() {
       <td><audio controls preload="none" src="/audio/${encodeURIComponent(ep.audio_filename)}"></audio></td>
       <td>${episodeStatusBadge(ep.publish_status, STATE.settings.publishing_mode)}${spotifyLink}</td>
       <td style="min-width:170px;">
-        <button class="primary" onclick="publishEpisode(${Number(ep.id)})">Post / Sync</button>
+        ${STATE.settings.publishing_mode === 'spotify_authors' ? '' : `<button class="primary" onclick="publishEpisode(${Number(ep.id)})">Post / Sync</button>`}
         <button onclick="showScript(${idx})">Read</button>
         <button onclick="regenerateEpisode(${Number(ep.id)})">Regenerate</button>
         <button class="danger" onclick="deleteEpisode(${Number(ep.id)}, ${Number(ep.episode_number)})">Delete</button>
@@ -797,7 +841,56 @@ async function deleteStory(storyId) {
   } catch (e) { toast('Story deletion failed: ' + e.message); }
 }
 
+async function publishAudiobook(storyId) {
+  const portal = window.open('https://authors.spotify.com/dash', '_blank', 'noopener');
+  toast('Preparing the Spotify upload files. Cover image generation can take up to a few minutes…');
+  try {
+    const story = (STATE?.stories || []).find(item => Number(item.id) === Number(storyId));
+    const retryOpenAICover = !['openai-gpt-image-2.5-sunburst', 'cloudflare-flux-1-schnell'].includes(story?.upload_metadata?.cover_image_source);
+    const prepared = await api('/api/stories/prepare-authors-package', 'POST', {
+      story_id: storyId,
+      retry_gpt_cover: retryOpenAICover,
+    });
+    const download = document.createElement('a');
+    download.href = prepared.download_url;
+    download.download = '';
+    document.body.appendChild(download);
+    download.click();
+    download.remove();
+    await loadState();
+    const coverNotice = prepared.cover_image_error
+      ? ' Cover image generation failed: ' + prepared.cover_image_error
+      : '';
+    toast((portal
+      ? 'Upload package downloaded. Complete the upload and click Submit & Publish in Spotify for Authors.'
+      : 'Package downloaded. Open authors.spotify.com and complete the upload there.') + coverNotice);
+  } catch (e) {
+    if (portal) portal.close();
+    toast('Could not prepare audiobook package: ' + e.message);
+  }
+}
+
+async function regenerateAudiobookCover(storyId) {
+  if (!confirm('Generate a new cover image with the selected provider? The current cover will be replaced in the audiobook package.')) return;
+  toast('Generating a new cover image. This can take up to a few minutes…');
+  try {
+    const prepared = await api('/api/stories/prepare-authors-package', 'POST', {
+      story_id: storyId,
+      retry_gpt_cover: true,
+    });
+    await loadState();
+    toast(prepared.cover_image_error
+      ? 'Cover regeneration failed: ' + prepared.cover_image_error
+      : 'New cover image generated and saved to the audiobook package.');
+  } catch (e) {
+    toast('Could not regenerate cover image: ' + e.message);
+  }
+}
+
 function episodeStatusBadge(status, publishingMode) {
+  if (publishingMode === 'spotify_authors') {
+    return `<span class="badge ${status === 'synced' ? 'warn' : ''}">${status === 'synced' ? 'Previously published as podcast' : 'Internal audiobook chapter'}</span>`;
+  }
   const states = {
     generated: ['Pending publish', 'warn'],
     rss_published: [publishingMode === 'local' ? 'Feed ready (local)' : 'Feed published · awaiting Spotify', 'warn'],
@@ -912,6 +1005,7 @@ async function saveSettings(ev) {
     default_voice: document.getElementById('sVoiceEn').value.trim() || 'Rishi',
     default_hindi_voice: document.getElementById('sVoiceHi').value.trim() || 'Lekha',
     llm_provider: document.getElementById('sLlmProvider').value,
+    image_provider: document.getElementById('sImageProvider').value,
     daily_time: document.getElementById('sDailyTime').value.trim() || '08:00',
     episodes_per_story: Number(document.getElementById('sEpsPerStory').value || 7),
     currency: document.getElementById('sCurrency').value,
@@ -928,19 +1022,25 @@ async function saveSettings(ev) {
   const spSec = document.getElementById('envSpotifySecret').value.trim();
   const gem = document.getElementById('envGemini').value.trim();
   const oai = document.getElementById('envOpenai').value.trim();
+  const cfAccount = document.getElementById('envCloudflareAccount').value.trim();
+  const cfToken = document.getElementById('envCloudflareToken').value.trim();
   const el = document.getElementById('envEleven').value.trim();
+  const elVoiceId = document.getElementById('envElevenVoiceId').value.trim();
   const s3AccessKey = document.getElementById('envS3AccessKey').value.trim();
   const s3SecretKey = document.getElementById('envS3SecretKey').value.trim();
   if (spId) payload.env.SPOTIFY_CLIENT_ID = spId;
   if (spSec) payload.env.SPOTIFY_CLIENT_SECRET = spSec;
   if (gem) payload.env.GEMINI_API_KEY = gem;
   if (oai) payload.env.OPENAI_API_KEY = oai;
+  if (cfAccount) payload.env.CLOUDFLARE_ACCOUNT_ID = cfAccount;
+  if (cfToken) payload.env.CLOUDFLARE_API_TOKEN = cfToken;
   if (el) payload.env.ELEVENLABS_API_KEY = el;
+  if (elVoiceId) payload.env.ELEVENLABS_DEFAULT_VOICE_ID = elVoiceId;
   if (s3AccessKey) payload.env.S3_ACCESS_KEY_ID = s3AccessKey;
   if (s3SecretKey) payload.env.S3_SECRET_ACCESS_KEY = s3SecretKey;
   try {
     await api('/api/settings', 'POST', payload);
-    ['envSpotifyId','envSpotifySecret','envGemini','envOpenai','envEleven','envS3AccessKey','envS3SecretKey'].forEach(id => document.getElementById(id).value = '');
+    ['envSpotifyId','envSpotifySecret','envGemini','envOpenai','envCloudflareAccount','envCloudflareToken','envEleven','envElevenVoiceId','envS3AccessKey','envS3SecretKey'].forEach(id => document.getElementById(id).value = '');
     toast('Saved settings to config.toml and secrets to .env!');
     loadState();
   } catch (e) { toast('Save failed: ' + e.message); }
@@ -977,10 +1077,10 @@ async function refreshSpotifyFeed() {
 }
 
 loadState().then(() => {
-  if (STATE?.settings?.spotify_enabled) refreshSpotifyFeed();
+  if (STATE?.settings?.spotify_enabled && STATE?.settings?.publishing_mode !== 'spotify_authors') refreshSpotifyFeed();
 });
 setInterval(() => {
-  if (!document.hidden && STATE?.settings?.spotify_enabled) refreshSpotifyFeed();
+  if (!document.hidden && STATE?.settings?.spotify_enabled && STATE?.settings?.publishing_mode !== 'spotify_authors') refreshSpotifyFeed();
 }, 5 * 60 * 1000);
 </script>
 </body>
@@ -1005,6 +1105,7 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
             data = path.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", _guess_mime(path))
+            self.send_header("Cache-Control", "no-store, max-age=0")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -1026,13 +1127,99 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                 self.wfile.write(data)
                 return
 
+            if path.startswith("/api/stories/") and path.endswith(("/cover.jpg", "/supplemental.pdf")):
+                story_id_text, _, asset_name = path.removeprefix("/api/stories/").partition("/")
+                allowed_assets = {"cover.jpg", "supplemental.pdf"}
+                if not story_id_text.isdigit() or asset_name not in allowed_assets:
+                    return self._send_json({"error": "Invalid story asset request."}, 400)
+                story = db.get_story(int(story_id_text))
+                if not story or not story.get("bundle_path"):
+                    return self._send_json({"error": "A completed audiobook bundle was not found for this story."}, 404)
+                bundle_root = cfg.audiobooks_dir.resolve()
+                bundle_dir = Path(str(story["bundle_path"])).expanduser().resolve()
+                if bundle_dir.parent != bundle_root:
+                    return self._send_json({"error": "The audiobook bundle path is invalid."}, 404)
+                target = _safe_file(bundle_dir, asset_name)
+                return self._send_file(target) if target else self._send_json({"error": "The requested bundle asset was not found."}, 404)
+
+            if path.startswith("/api/stories/") and path.endswith("/authors-package.zip"):
+                story_id_text = path.removeprefix("/api/stories/").removesuffix("/authors-package.zip")
+                if not story_id_text.isdigit():
+                    return self._send_json({"error": "Invalid story ID."}, 400)
+                story = db.get_story(int(story_id_text))
+                if not story or not story.get("bundle_path"):
+                    return self._send_json({"error": "A completed audiobook bundle was not found for this story."}, 404)
+                bundle_root = cfg.audiobooks_dir.resolve()
+                bundle_dir = Path(str(story["bundle_path"])).expanduser().resolve()
+                if bundle_dir.parent != bundle_root or not bundle_dir.is_dir():
+                    return self._send_json({"error": "The audiobook bundle path is invalid or missing."}, 404)
+                required = ("cover.jpg", "metadata.json", "supplemental.pdf")
+                if any(not (bundle_dir / name).is_file() for name in required):
+                  return self._send_json({"error": "Prepare this audiobook package from its dashboard card before downloading."}, 409)
+
+                archive_buffer = io.BytesIO()
+                with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for file in bundle_dir.rglob("*"):
+                        if file.is_file():
+                            archive.write(file, Path(bundle_dir.name) / file.relative_to(bundle_dir))
+                archive_bytes = archive_buffer.getvalue()
+                filename = f"{story.get('slug', 'audiobook')}-spotify-authors.zip"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(archive_bytes)))
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+                return
+
             if path == "/api/state":
-                build_rss_feed(cfg, db)
-                rss_feeds = [
-                    {"label": "Combined Feed (EN + HI)", "path": "/feed/rss.xml", "url": f"{cfg.base_url}/feed/rss.xml", **validate_rss_feed(cfg.rss_path)},
-                    {"label": "English Show Feed", "path": "/feed/rss-en.xml", "url": f"{cfg.base_url}/feed/rss-en.xml", **validate_rss_feed(cfg.rss_path_en)},
-                    {"label": "Hindi Show Feed (हिंदी)", "path": "/feed/rss-hi.xml", "url": f"{cfg.base_url}/feed/rss-hi.xml", **validate_rss_feed(cfg.rss_path_hi)},
-                ]
+                authors_only = str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors"
+                if authors_only:
+                    rss_feeds = []
+                    rss_state = {"url": "", "valid": False, "disabled": True}
+                else:
+                    build_rss_feed(cfg, db)
+                    rss_feeds = [
+                        {"label": "Combined Feed (EN + HI)", "path": "/feed/rss.xml", "url": f"{cfg.base_url}/feed/rss.xml", **validate_rss_feed(cfg.rss_path)},
+                        {"label": "English Show Feed", "path": "/feed/rss-en.xml", "url": f"{cfg.base_url}/feed/rss-en.xml", **validate_rss_feed(cfg.rss_path_en)},
+                        {"label": "Hindi Show Feed (हिंदी)", "path": "/feed/rss-hi.xml", "url": f"{cfg.base_url}/feed/rss-hi.xml", **validate_rss_feed(cfg.rss_path_hi)},
+                    ]
+                    rss_state = {"url": f"{cfg.base_url}/feed/rss.xml", **validate_rss_feed(cfg.rss_path)}
+                story_cards = db.list_stories(limit=50)
+                for story_card in story_cards:
+                    story_card["upload_metadata"] = {}
+                    story_card["bundle_assets"] = {
+                        "audio_count": 0,
+                        "cover_available": False,
+                        "supplemental_pdf_available": False,
+                    }
+                    raw_bundle = str(story_card.get("bundle_path", ""))
+                    if not raw_bundle:
+                        continue
+                    bundle_root = cfg.audiobooks_dir.resolve()
+                    bundle_dir = Path(raw_bundle).expanduser().resolve()
+                    if bundle_dir.parent != bundle_root or not bundle_dir.is_dir():
+                        continue
+                    story_card["bundle_assets"]["cover_available"] = (bundle_dir / "cover.jpg").is_file()
+                    story_card["bundle_assets"]["supplemental_pdf_available"] = (bundle_dir / "supplemental.pdf").is_file()
+                    metadata_file = bundle_dir / "metadata.json"
+                    if metadata_file.is_file():
+                        try:
+                            bundle_metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+                            story_card["upload_metadata"] = {
+                                key: bundle_metadata.get(key, "")
+                              for key in (
+                                "title", "subtitle", "series_name", "series_number", "description",
+                                  "metadata_source", "cover_image_source", "cover_image_error",
+                              )
+                            }
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    chapters_dir = bundle_dir / "chapters"
+                    if chapters_dir.is_dir():
+                        story_card["bundle_assets"]["audio_count"] = sum(
+                            1 for item in chapters_dir.iterdir() if item.is_file()
+                        )
                 self._send_json(
                     {
                         "stats": db.stats(currency=cfg.currency),
@@ -1042,6 +1229,7 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                             "currency": cfg.currency,
                             "language_mode": cfg.language_mode,
                             "llm_provider": cfg.story.get("provider", "mock"),
+                            "image_provider": cfg.raw.get("images", {}).get("provider", "cloudflare"),
                             "tts_provider": cfg.tts.get("provider", "macos_say"),
                             "default_voice": cfg.tts.get("default_voice", "Rishi"),
                             "default_hindi_voice": cfg.tts.get("default_hindi_voice", "Lekha"),
@@ -1063,19 +1251,22 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                                 "SPOTIFY_CLIENT_SECRET": _secret_status("SPOTIFY_CLIENT_SECRET"),
                                 "GEMINI_API_KEY": _secret_status("GEMINI_API_KEY"),
                                 "OPENAI_API_KEY": _secret_status("OPENAI_API_KEY"),
+                                "CLOUDFLARE_ACCOUNT_ID": _secret_status("CLOUDFLARE_ACCOUNT_ID"),
+                                "CLOUDFLARE_API_TOKEN": _secret_status("CLOUDFLARE_API_TOKEN"),
                                 "ELEVENLABS_API_KEY": _secret_status("ELEVENLABS_API_KEY"),
+                                "ELEVENLABS_DEFAULT_VOICE_ID": _secret_status("ELEVENLABS_DEFAULT_VOICE_ID"),
                                 "S3_ACCESS_KEY_ID": _secret_status("S3_ACCESS_KEY_ID"),
                                 "S3_SECRET_ACCESS_KEY": _secret_status("S3_SECRET_ACCESS_KEY"),
                             },
                         },
                         "tastes": [{"id": t.id, "name": t.name, "mood": t.mood} for t in cfg.tastes],
                         "active_stories": db.list_active_stories(),
-                        "stories": db.list_stories(limit=50),
+                        "stories": story_cards,
                         "episodes": db.list_episodes(limit=150),
                         "queued_ideas": db.list_queued_ideas(),
                         "weekly_reviews": db.list_weekly_reviews(limit=20),
                         "runs": db.list_runs(limit=30),
-                        "rss": {"url": f"{cfg.base_url}/feed/rss.xml", **validate_rss_feed(cfg.rss_path)},
+                        "rss": rss_state,
                         "rss_feeds": rss_feeds,
                     }
                 )
@@ -1086,6 +1277,8 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                 return self._send_file(target) if target else self._send_json({"error": "Not found"}, 404)
 
             if path.startswith("/feed/"):
+                if str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors":
+                    return self._send_json({"error": "RSS feeds are disabled in Spotify for Authors audiobook-only mode."}, 404)
                 build_rss_feed(cfg, db)
                 target = _safe_file(cfg.feed_dir, path.removeprefix("/feed/"))
                 return self._send_file(target) if target else self._send_json({"error": "Not found"}, 404)
@@ -1117,6 +1310,8 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                     return self._send_json({"ok": True, **result})
 
                 if path == "/api/episodes/publish":
+                  if str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors":
+                    return self._send_json({"error": "Audiobook-only mode does not publish individual chapters."}, 400)
                   episode_id = int(body.get("episode_id", 0))
                   result = publish_episode_now(cfg, db, episode_id)
                   return self._send_json({"ok": True, **result})
@@ -1134,13 +1329,17 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                     if story:
                         _remove_story_bundle(cfg, str(story.get("bundle_path", "")))
                     db.refresh_story_after_episode_delete(story_id)
-                    build_rss_feed(cfg, db)
-                    try:
-                        publishing = sync_published_feed(cfg)
+                    if str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors":
+                        publishing = {"mode": "spotify_authors", "synced": False}
                         publish_error = ""
-                    except Exception as exc:
-                        publishing = {"synced": False}
-                        publish_error = str(exc)
+                    else:
+                        build_rss_feed(cfg, db)
+                        try:
+                            publishing = sync_published_feed(cfg)
+                            publish_error = ""
+                        except Exception as exc:
+                            publishing = {"synced": False}
+                            publish_error = str(exc)
                     db.log_run(
                         "delete_episode", "success",
                         f"Deleted episode {episode['episode_number']} and {len(removed) - 1} later episode(s) from '{episode['story_title']}'.",
@@ -1149,6 +1348,49 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                     return self._send_json({
                         "ok": True, "deleted_episodes": len(removed),
                         "publishing": publishing, "publish_error": publish_error,
+                    })
+
+                if path == "/api/stories/prepare-authors-package":
+                    story_id = int(body.get("story_id", 0))
+                    story = db.get_story(story_id)
+                    if not story:
+                        return self._send_json({"error": "Story not found."}, 404)
+                    if str(story.get("status", "")) != "completed":
+                        return self._send_json({"error": "Finish all chapters before preparing the full audiobook upload package."}, 409)
+                    bundle_path = str(story.get("bundle_path", ""))
+                    bundle_dir = Path(bundle_path).expanduser().resolve() if bundle_path else Path()
+                    if not bundle_path or bundle_dir.parent != cfg.audiobooks_dir.resolve():
+                        return self._send_json({"error": "The completed audiobook bundle path is missing or invalid."}, 404)
+                    try:
+                      existing_metadata = json.loads((bundle_dir / "metadata.json").read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                      existing_metadata = {}
+                    required_fields = {"title", "subtitle", "series_name", "series_number", "description", "cover_image"}
+                    package_ready = (
+                        required_fields.issubset(existing_metadata)
+                        and all((bundle_dir / name).is_file() for name in ("cover.jpg", "supplemental.pdf"))
+                    )
+                    if not package_ready:
+                      bundle_dir = bundle_story_as_audiobook(
+                        cfg,
+                        db,
+                        story_id,
+                            force_cover_art=bool(body.get("retry_gpt_cover", False)),
+                      )
+                    elif bool(body.get("retry_gpt_cover", False)):
+                      bundle_dir = bundle_story_as_audiobook(cfg, db, story_id, force_cover_art=True)
+                    final_metadata = json.loads((bundle_dir / "metadata.json").read_text(encoding="utf-8"))
+                    db.log_run(
+                        "prepare_authors_package", "success",
+                        f"Prepared Spotify for Authors upload package for '{story['title']}'.",
+                        {"story_id": story_id, "bundle_path": str(bundle_dir)},
+                    )
+                    return self._send_json({
+                        "ok": True,
+                        "download_url": f"/api/stories/{story_id}/authors-package.zip",
+                        "bundle_path": str(bundle_dir),
+                        "cover_image_source": final_metadata.get("cover_image_source", ""),
+                        "cover_image_error": final_metadata.get("cover_image_error", ""),
                     })
 
                 if path == "/api/stories/delete":
@@ -1161,11 +1403,15 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                         _remove_episode_audio(cfg, str(episode.get("audio_filename", "")))
                     _remove_story_bundle(cfg, str(story.get("bundle_path", "")))
                     db.delete_story(story_id)
-                    build_rss_feed(cfg, db)
-                    try:
+                    if str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors":
+                      publishing = {"mode": "spotify_authors", "synced": False}
+                      publish_error = ""
+                    else:
+                      build_rss_feed(cfg, db)
+                      try:
                         publishing = sync_published_feed(cfg)
                         publish_error = ""
-                    except Exception as exc:
+                      except Exception as exc:
                         publishing = {"synced": False}
                         publish_error = str(exc)
                     db.log_run(
@@ -1256,6 +1502,9 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                         "story": {
                             "provider": str(body.get("llm_provider", "mock")),
                         },
+                        "images": {
+                            "provider": str(body.get("image_provider", "cloudflare")) if str(body.get("image_provider", "cloudflare")) in ("cloudflare", "openai") else "cloudflare",
+                        },
                         "schedule": {
                             "daily_time": str(body.get("daily_time", "08:00")),
                             "episodes_per_story": max(2, int(body.get("episodes_per_story", 7))),
@@ -1283,8 +1532,11 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
                         "SPOTIFY_CLIENT_SECRET",
                         "GEMINI_API_KEY",
                         "OPENAI_API_KEY",
+                        "CLOUDFLARE_ACCOUNT_ID",
+                        "CLOUDFLARE_API_TOKEN",
                         "ANTHROPIC_API_KEY",
                         "ELEVENLABS_API_KEY",
+                        "ELEVENLABS_DEFAULT_VOICE_ID",
                         "S3_ACCESS_KEY_ID",
                         "S3_SECRET_ACCESS_KEY",
                     }
@@ -1312,7 +1564,8 @@ def make_handler(cfg: StudioConfig, db: StudioDB):
 
 
 def serve_dashboard(cfg: StudioConfig, db: StudioDB, *, host: str = "127.0.0.1", port: int = 8787) -> None:
-    build_rss_feed(cfg, db)
+    if str(cfg.publishing.get("mode", "local")).lower() != "spotify_authors":
+        build_rss_feed(cfg, db)
     server = ThreadingHTTPServer((host, port), make_handler(cfg, db))
     print(f"[dashboard] Running at http://{host}:{port}")
     print(f"[dashboard] Combined RSS: http://{host}:{port}/feed/rss.xml")

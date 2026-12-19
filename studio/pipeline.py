@@ -55,6 +55,7 @@ def run_daily_cycle(
 
     results: list[dict[str, Any]] = []
     skipped: list[str] = []
+    authors_only = str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors"
     engine = StoryEngine(cfg, db)
     tts = TTSEngine(cfg)
 
@@ -114,17 +115,30 @@ def run_daily_cycle(
                 bundle_path = str(bundle_dir)
                 db.complete_story(story["id"], bundle_path=bundle_path)
 
-            rss_path = build_rss_feed(cfg, db)
-            rss_check = validate_rss_feed(rss_path)
-            publish_result = sync_published_feed(cfg, new_audio_path=audio.audio_path)
-            if publish_result.get("synced"):
-                db.mark_episode_publish_status(episode["id"], "rss_published")
+            if authors_only:
+                rss_path = None
+                rss_check = {"valid": False, "skipped": True}
+                publish_result = {
+                    "mode": "spotify_authors",
+                    "synced": False,
+                    "note": "Chapters remain local; upload the completed story bundle manually in Spotify for Authors.",
+                }
+            else:
+                rss_path = build_rss_feed(cfg, db)
+                rss_check = validate_rss_feed(rss_path)
+                publish_result = sync_published_feed(cfg, new_audio_path=audio.audio_path)
+                if publish_result.get("synced"):
+                    db.mark_episode_publish_status(episode["id"], "rss_published")
 
             lang_tag = "HI" if lang == "hi" else "EN"
             msg = (
                 f"[{lang_tag}] '{story['title']}' Ep {ep_num}/{story['total_episodes']}: "
                 f"{ep_title} ({audio.duration_seconds}s via {audio.voice_used})"
-                + (" [COMPLETE & BUNDLED]" if is_finale else "")
+                + (
+                    " [COMPLETE AUDIOBOOK BUNDLE READY FOR SPOTIFY FOR AUTHORS]"
+                    if is_finale and authors_only
+                    else " [COMPLETE & BUNDLED]" if is_finale else ""
+                )
             )
             item_res = {
                 "language": lang,
@@ -139,7 +153,7 @@ def run_daily_cycle(
                 "audio_file": str(audio.audio_path),
                 "duration_seconds": audio.duration_seconds,
                 "voice_used": audio.voice_used,
-                "rss_path": str(rss_path),
+                "rss_path": str(rss_path) if rss_path else "",
                 "rss_valid": rss_check["valid"],
                 "publish": publish_result,
                 "episode": episode,
@@ -158,10 +172,10 @@ def run_daily_cycle(
             db.log_run(run_type, "skipped", msg, {"publish_date": day_str, "skipped": skipped})
             return {"ran": False, "reason": "already_published_today", "message": msg, "results": []}
 
-        # Optional Spotify live check
+        # Optional Spotify catalog sync is for podcast feeds, not audiobook-only publishing.
         spotify_sync: dict[str, Any] = {"checked": False}
         sp = SpotifyClient(cfg)
-        if sp.is_configured:
+        if not authors_only and sp.is_configured:
             try:
                 spotify_sync = sp.sync_live_status(db)
             except Exception as sp_exc:
@@ -237,6 +251,7 @@ def regenerate_episode(cfg: StudioConfig, db: StudioDB, episode_id: int) -> dict
         },
     )
 
+    authors_only = str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors"
     current_eps = db.list_episodes(story_id=int(story["id"]))
     if len(current_eps) >= int(story["total_episodes"]):
         bundle_dir = bundle_story_as_audiobook(cfg, db, int(story["id"]))
@@ -246,20 +261,33 @@ def regenerate_episode(cfg: StudioConfig, db: StudioDB, episode_id: int) -> dict
         if latest and int(latest["id"]) == episode_id:
             db.update_story_summary(int(story["id"]), str(payload.get("updated_running_summary", "")).strip())
 
-    rss_path = build_rss_feed(cfg, db)
-    publish_result = sync_published_feed(cfg, new_audio_path=audio.audio_path)
-    if publish_result.get("synced"):
-        db.mark_episode_publish_status(episode_id, "rss_published")
+    if authors_only:
+        rss_path = None
+        publish_result = {
+            "mode": "spotify_authors",
+            "synced": False,
+            "note": "Updated local audiobook chapter/bundle. Upload the completed story manually in Spotify for Authors.",
+        }
+    else:
+        rss_path = build_rss_feed(cfg, db)
+        publish_result = sync_published_feed(cfg, new_audio_path=audio.audio_path)
+        if publish_result.get("synced"):
+            db.mark_episode_publish_status(episode_id, "rss_published")
     db.log_run(
         "regenerate_episode", "success",
         f"Regenerated '{story['title']}' episode {ep_num}; remote Spotify may retain its previous audio until re-ingested.",
         {"episode_id": episode_id, "audio_file": audio.audio_filename},
     )
-    return {"episode_id": episode_id, "rss_path": str(rss_path), "publish": publish_result}
+    return {"episode_id": episode_id, "rss_path": str(rss_path) if rss_path else "", "publish": publish_result}
 
 
 def publish_episode_now(cfg: StudioConfig, db: StudioDB, episode_id: int) -> dict[str, Any]:
     """Rebuild the feed and immediately sync an existing episode to its configured host."""
+    if str(cfg.publishing.get("mode", "local")).lower() == "spotify_authors":
+        raise ValueError(
+            "Audiobook-only mode does not publish individual chapters. "
+            "Upload the completed story bundle in Spotify for Authors."
+        )
     episode = db.get_episode(episode_id)
     if not episode:
         raise ValueError(f"Episode {episode_id} was not found.")

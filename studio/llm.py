@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
+import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+import certifi
 
 from studio.config import StudioConfig, TasteProfile
 
@@ -28,12 +32,19 @@ def _extract_json(text: str) -> dict[str, Any]:
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int = 120) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"LLM API HTTP {exc.code} from {url}: {body[:400]}") from exc
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    safe_url = re.sub(r"([?&]key=)[^&]+", r"\1[REDACTED]", url)
+    retryable_statuses = {429, 500, 502, 503, 504}
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in retryable_statuses and attempt < 3:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            raise RuntimeError(f"LLM API HTTP {exc.code} from {safe_url}: {body[:400]}") from exc
 
 
 class LLMClient:
@@ -56,7 +67,7 @@ class LLMClient:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not set in .env or Settings.")
-        model = self.model or "gemini-2.5-flash"
+        model = self.model or "gemini-3.5-flash-lite"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},

@@ -4,6 +4,9 @@ Version: 0.1.0
 Summary: Automated daily serialized audiobook & podcast story studio for Spotify (RSS publishing + audiobook bundling + weekly review)
 Requires-Python: >=3.11
 Requires-Dist: certifi>=2024.2.2
+Requires-Dist: Pillow>=11.0.0
+Requires-Dist: reportlab>=4.2.0
+Requires-Dist: uharfbuzz>=0.40.0
 Provides-Extra: edge-tts
 Requires-Dist: edge-tts>=6.1.12; extra == "edge-tts"
 Provides-Extra: s3
